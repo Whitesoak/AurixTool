@@ -303,29 +303,36 @@ namespace AurixDesktop
                 }finally{Marshal.FreeHGlobal(dataBuffer);Marshal.FreeHGlobal(tx);}
             }
         }
-        public uint ReadAddressRegister11()
+        readonly Dictionary<string,RegisterInfo> debugRegisters=new Dictionary<string,RegisterInfo>();
+        public uint ReadAddressRegister11(){return ReadDebugRegister("A11");}
+        internal uint ReadDebugRegister(string name)
         {
             lock(gate)
             {
-                if(!Connected||QueryState()!=3)throw new InvalidOperationException("CPU0 must be halted before reading A11.");
-                var groupsFn=Function<Query>("mcd_qry_reg_groups_f");var map=Function<RegisterMap>("mcd_qry_reg_map_f");
-                var groups=Items<RegisterGroup>((ref uint n,IntPtr data)=>groupsFn(core,0,ref n,data),"enumerate register groups");
-                RegisterInfo found=new RegisterInfo();
-                foreach(var group in groups)
+                if(!Connected||QueryState()!=3)throw new InvalidOperationException("CPU0 must be halted before reading "+name+".");
+                RegisterInfo found;
+                if(!debugRegisters.TryGetValue(name,out found))
                 {
-                    var registers=Items<RegisterInfo>((ref uint n,IntPtr data)=>map(core,group.Id,0,ref n,data),"enumerate registers");
-                    found=registers.FirstOrDefault(r=>String.Equals(r.Name,"A11",StringComparison.OrdinalIgnoreCase)&&r.Bits==32&&r.ReadSideEffects==0);
-                    if(!String.IsNullOrEmpty(found.Name))break;
+                    var groupsFn=Function<Query>("mcd_qry_reg_groups_f");var map=Function<RegisterMap>("mcd_qry_reg_map_f");
+                    var groups=Items<RegisterGroup>((ref uint n,IntPtr data)=>groupsFn(core,0,ref n,data),"enumerate register groups");
+                    found=new RegisterInfo();
+                    foreach(var group in groups)
+                    {
+                        var registers=Items<RegisterInfo>((ref uint n,IntPtr data)=>map(core,group.Id,0,ref n,data),"enumerate registers");
+                        found=registers.FirstOrDefault(r=>String.Equals(r.Name,name,StringComparison.OrdinalIgnoreCase)&&r.Bits==32&&r.ReadSideEffects==0);
+                        if(!String.IsNullOrEmpty(found.Name))break;
+                    }
+                    if(String.IsNullOrEmpty(found.Name))throw new InvalidOperationException("MCD does not expose a safe CPU0 "+name+" register.");
+                    debugRegisters.Add(name,found);
                 }
-                if(String.IsNullOrEmpty(found.Name))throw new InvalidOperationException("MCD does not expose a safe CPU0 A11 register.");
                 IntPtr buffer=Marshal.AllocHGlobal(4),tx=Marshal.AllocHGlobal(Marshal.SizeOf(typeof(Transaction)));
                 try
                 {
                     var transaction=new Transaction{Address=found.Address,Access=1,Width=4,Data=buffer,Bytes=4};
                     Marshal.StructureToPtr(transaction,tx,false);var list=new TransactionList{Transactions=tx,Count=1};
-                    Check(execute(core,ref list),"read CPU0 A11");
+                    Check(execute(core,ref list),"read CPU0 "+name);
                     transaction=(Transaction)Marshal.PtrToStructure(tx,typeof(Transaction));
-                    if(list.CountOk!=1||transaction.BytesOk!=4)throw new IOException("A11 register read was incomplete.");
+                    if(list.CountOk!=1||transaction.BytesOk!=4)throw new IOException(name+" register read was incomplete.");
                     return unchecked((uint)Marshal.ReadInt32(buffer));
                 }
                 finally{Marshal.FreeHGlobal(buffer);Marshal.FreeHGlobal(tx);}
@@ -397,7 +404,7 @@ namespace AurixDesktop
                 if(core!=IntPtr.Zero){closeCore(core);core=IntPtr.Zero;}
                 if(server!=IntPtr.Zero){closeServer(server);server=IntPtr.Zero;}
                 if(initialized){exit();initialized=false;}
-                pcRegister=null;Description=null;if(Trace!=null)Trace("DAS 连接已清理（未改变 CPU 运行状态）");
+                pcRegister=null;debugRegisters.Clear();Description=null;if(Trace!=null)Trace("DAS 连接已清理（未改变 CPU 运行状态）");
             }
         }
         public void Dispose(){Disconnect();/* DAS owns worker threads; keep its module mapped until process exit. */}

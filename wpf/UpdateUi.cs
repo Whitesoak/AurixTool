@@ -29,7 +29,15 @@ namespace AurixDesktop
             updateBadge.Click+=(s,e)=>ConfirmUpdate();
             footer.Children.Add(updateBadge);
             var version=WpfUi.Text("v"+Paths.ReleaseVersion,11,false);
-            version.Foreground=WpfUi.Muted;
+            var url=GitHubUpdate.Home+"/releases/tag/v"+Paths.ReleaseVersion;
+            var link=new System.Windows.Documents.Hyperlink(new System.Windows.Documents.Run(version.Text)){
+                Foreground=WpfUi.Blue,ToolTip=url};
+            link.Click+=(s,e)=>{
+                try{Process.Start(new ProcessStartInfo(url){UseShellExecute=true});}
+                catch(Exception error){Log(error.Message);Toast("Cannot open "+url,false);}
+            };
+            version.Inlines.Clear();
+            version.Inlines.Add(link);
             version.HorizontalAlignment=HorizontalAlignment.Center;
             footer.Children.Add(version);
             side.Children.Add(footer);

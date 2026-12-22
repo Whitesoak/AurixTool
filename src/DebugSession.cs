@@ -23,7 +23,12 @@ namespace AurixDesktop
         byte[] Read(uint address,int size);
     }
     internal interface IReturnAddressTarget { uint ReturnAddress(); }
-    internal sealed class McdDebugTarget : IDebugTarget,IReturnAddressTarget
+    internal interface IInterruptTarget : IReturnAddressTarget
+    {
+        uint InterruptControl();
+        uint VectorBase();
+    }
+    internal sealed class McdDebugTarget : IDebugTarget,IInterruptTarget
     {
         readonly McdMemoryReader reader=new McdMemoryReader();
         public McdDebugTarget(Action<string> trace){reader.Trace=trace;}
@@ -33,6 +38,8 @@ namespace AurixDesktop
         public uint State(){return reader.QueryState();}
         public uint Pc(){return reader.ReadProgramCounter();}
         public uint ReturnAddress(){return reader.ReadAddressRegister11();}
+        public uint InterruptControl(){return reader.ReadDebugRegister("ICR");}
+        public uint VectorBase(){return reader.ReadDebugRegister("BIV");}
         public void Halt(){reader.SetPaused(true);}
         public void Run(){reader.DebugRun();}
         public void ResetHalted(){reader.ResetAndHalt();}
@@ -146,20 +153,42 @@ namespace AurixDesktop
             if(!Connected)throw new InvalidOperationException("请先连接。");
             target.Halt();entry=null;ClearHardware();return Snapshot();
         }
-        public DebugSnapshot Step(bool sourceLine,DebugSourceMap map,CancellationToken cancel)
+        bool StepInstruction(bool ignoreInterrupts,CancellationToken cancel,Stopwatch timer,int limit)
+        {
+            if(!ignoreInterrupts){target.Step();RequireHalted();return false;}
+            var cpu=target as IInterruptTarget;
+            if(cpu==null)throw new NotSupportedException("Ignore interrupts requires CPU0 ICR, BIV and A11.");
+            uint priority=cpu.InterruptControl()&255;
+            target.Step();RequireHalted();
+            uint next=cpu.InterruptControl()&255;
+            if(next<=priority||cancel.IsCancellationRequested)return false;
+            // MTCR can raise priority too. Require the actual interrupt vector PC.
+            uint biv=cpu.VectorBase();
+            uint vector=(biv&~1u)|(next<<((biv&1)==0?5:3));
+            uint pc=target.Pc();
+            if(pc!=vector)return false;
+            // Never let Step Over mistake an interrupt frame for a function call.
+            if(Breakpoints.Any(b=>DebugSourceMap.Canonical(b.Address)==DebugSourceMap.Canonical(pc)))return true;
+            uint resume=cpu.ReturnAddress();
+            int remaining=limit-(int)timer.ElapsedMilliseconds;
+            if(resume==0||(resume&1)!=0||resume==pc||remaining<=0||cancel.IsCancellationRequested)return true;
+            RunTo(resume,cancel,remaining);
+            return true;
+        }
+        public DebugSnapshot Step(bool sourceLine,DebugSourceMap map,CancellationToken cancel,bool ignoreInterrupts=false)
         {
             RequireHalted();entry=null;ClearHardware();
             var initial=map==null?null:map.At(target.Pc());var timer=Stopwatch.StartNew();int count=0;
             do
             {
                 if(cancel.IsCancellationRequested)break;
-                target.Step();RequireHalted();count++;
+                StepInstruction(ignoreInterrupts,cancel,timer,3000);count++;
                 uint pc=target.Pc();var current=map==null?null:map.At(pc);
                 if(!sourceLine||initial==null||current==null||current.File!=initial.File||current.Line!=initial.Line||Breakpoints.Any(b=>DebugSourceMap.Canonical(b.Address)==DebugSourceMap.Canonical(pc)))break;
             }while(count<2000&&timer.ElapsedMilliseconds<3000);
             var result=Snapshot();result.Message="已执行 "+count+" 条指令"+(cancel.IsCancellationRequested?" · 已取消行步进":sourceLine&&(count>=2000||timer.ElapsedMilliseconds>=3000)?" · 达到步进上限，仍保持暂停":"");return result;
         }
-        public DebugSnapshot StepOver(DebugSourceMap map,CancellationToken cancel)
+        public DebugSnapshot StepOver(DebugSourceMap map,CancellationToken cancel,bool ignoreInterrupts=false)
         {
             RequireHalted();entry=null;ClearHardware();
             var register=target as IReturnAddressTarget;
@@ -169,9 +198,10 @@ namespace AurixDesktop
             do
             {
                 if(cancel.IsCancellationRequested)break;
-                uint before=target.Pc(),oldReturn=register.ReturnAddress();target.Step();RequireHalted();count++;
+                uint before=target.Pc(),oldReturn=register.ReturnAddress();
+                bool interrupted=StepInstruction(ignoreInterrupts,cancel,timer,5000);count++;
                 uint after=target.Pc();uint returnAddress=register.ReturnAddress();
-                if(returnAddress!=oldReturn&&(returnAddress==before+2||returnAddress==before+4)&&after!=returnAddress&&after!=before+2&&after!=before+4)
+                if(!interrupted&&!cancel.IsCancellationRequested&&returnAddress!=oldReturn&&(returnAddress==before+2||returnAddress==before+4)&&after!=returnAddress&&after!=before+2&&after!=before+4)
                     RunTo(returnAddress,cancel,Math.Max(500,5000-(int)timer.ElapsedMilliseconds));
                 uint pc=target.Pc();var current=map==null?null:map.At(pc);
                 if(initial==null||current==null||current.File!=initial.File||current.Line!=initial.Line||Breakpoints.Any(b=>DebugSourceMap.Canonical(b.Address)==DebugSourceMap.Canonical(pc)))break;

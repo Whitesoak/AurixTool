@@ -42,7 +42,20 @@ namespace AurixDesktop
         readonly List<Tuple<double,int>> gutterLines=new List<Tuple<double,int>>();
         public event Action<int> BreakpointRequested;
         public Func<int,bool> HasBreakpoint,IsExecutable;
-        public int PcLine;
+        readonly Polygon pointer=new Polygon{Points=new PointCollection{new Point(2,2),new Point(2,17),new Point(16,9.5)},Fill=WpfUi.Blue};
+        int pcLine;
+        public int PcLine
+        {
+            get{return pcLine;}
+            set
+            {
+                if(pcLine==value)return;
+                navigationRequest++;
+                pcLine=value;
+                gutter.Children.Remove(pointer);
+                DrawGutter();
+            }
+        }
         public int CurrentLine{get{return code.GetLineIndexFromCharacterIndex(code.CaretIndex)+1;}}
         public int LineCount{get{return lines.Length;}}
         public string SelectedSearchText{get{string value=code.SelectedText;
@@ -87,7 +100,7 @@ namespace AurixDesktop
                 int index=code.GetCharacterIndexFromLineIndex(line-1);
                 if(index<0)return;
                 int offset=Math.Min(lines[line-1].Length,Math.Max(0,column-1));
-                int length=matchLength>0?Math.Min(matchLength,lines[line-1].Length-offset):lines[line-1].Length;
+                int length=matchLength>0?Math.Min(matchLength,lines[line-1].Length-offset):line==PcLine?0:lines[line-1].Length;
                 if(matchLength>0&&length>0&&lines[line-1].Skip(offset).Take(length).All(IsIdentifierCharacter))
                 {
                     while(offset>0&&IsIdentifierCharacter(lines[line-1][offset-1])){offset--;length++;}
@@ -175,7 +188,15 @@ namespace AurixDesktop
                 catch(RegexMatchTimeoutException){}
             }
         }
+        bool drawingGutter;
         void DrawGutter()
+        {
+            if(drawingGutter)return;
+            drawingGutter=true;
+            try{RenderGutter();}
+            finally{drawingGutter=false;}
+        }
+        void RenderGutter()
         {
             if(!IsLoaded||code.LineCount==0)return;
             DrawSyntax();
@@ -187,17 +208,17 @@ namespace AurixDesktop
                 int character=code.GetCharacterIndexFromLineIndex(index);if(character<0)continue;
                 Rect rect=code.GetRectFromCharacterIndex(character);if(rect.IsEmpty)continue;
                 double y=rect.Top;int line=index+1;gutterLines.Add(Tuple.Create(y+9,line));
-                if(PcLine==line){var shade=new Rectangle{Width=62,Height=19,Fill=WpfUi.Brush("#263d51")};Canvas.SetTop(shade,y);gutter.Children.Add(shade);}
                 if(PcLine==line)
                 {
-                    var pointer=new Polygon{Points=new PointCollection{new Point(2,2),new Point(2,17),new Point(16,9.5)},Fill=WpfUi.Blue};
+                    var shade=new Rectangle{Width=62,Height=19,Fill=WpfUi.Brush("#263d51")};
+                    Canvas.SetTop(shade,y);gutter.Children.Add(shade);
                     Canvas.SetTop(pointer,y);gutter.Children.Add(pointer);
                 }
                 if(HasBreakpoint!=null&&HasBreakpoint(line))
                 {
                     var mark=new Ellipse{Width=10,Height=10,Fill=WpfUi.Red};Canvas.SetLeft(mark,16);Canvas.SetTop(mark,y+4);gutter.Children.Add(mark);
                 }
-                else if(IsExecutable!=null&&IsExecutable(line))
+                else if(PcLine!=line&&IsExecutable!=null&&IsExecutable(line))
                 {
                     var mark=new Ellipse{Width=4,Height=4,Fill=WpfUi.Muted};Canvas.SetLeft(mark,9);Canvas.SetTop(mark,y+7);gutter.Children.Add(mark);
                 }
@@ -339,9 +360,10 @@ namespace AurixDesktop
             startButton=Tool(bar,"▶",Start);startButton.ToolTip="Start from entry";
             continueButton=Tool(bar,"▷",async()=>await Run(async()=>UpdateState(await Task.Run(()=>session.Continue()))));continueButton.ToolTip="Continue";
             pauseButton=Tool(bar,"Ⅱ",async()=>await Run(async()=>UpdateState(await Task.Run(()=>session.Pause()))));pauseButton.ToolTip="Pause";
-            intoButton=Tool(bar,"↓",async()=>await Step(()=>session.Step(true,map,stepping.Token)));intoButton.ToolTip="Step Into";
-            overButton=Tool(bar,"⇥",async()=>await Step(()=>session.StepOver(map,stepping.Token)));overButton.ToolTip="Step Over";
-            returnButton=Tool(bar,"↰",async()=>await Step(()=>session.StepReturn(stepping.Token)));returnButton.ToolTip="Step Return";
+            intoButton=Tool(bar,"↓",async()=>await Step(ignore=>session.Step(true,map,stepping.Token,ignore)));intoButton.ToolTip="Step Into";
+            overButton=Tool(bar,"⇥",async()=>await Step(ignore=>session.StepOver(map,stepping.Token,ignore)));overButton.ToolTip="Step Over";
+            returnButton=Tool(bar,"↰",async()=>await Step(ignore=>session.StepReturn(stepping.Token)));returnButton.ToolTip="Step Return";
+            bar.Children.Add(ignoreInterrupts);
             state.Foreground=WpfUi.Blue;state.Margin=new Thickness(2,4,0,0);Grid.SetRow(state,3);top.Children.Add(state);
             UpdateButtons();
         }
@@ -770,9 +792,25 @@ namespace AurixDesktop
             await Run(async()=>{string actual;uint address=DebugSession.ResolveEntry(symbols,entry.Text,out actual);
                 preferences.DebugEntry=entry.Text;save();UpdateState(await Task.Run(()=>session.Start(address,preferences.DasPort)));});
         }
-        async Task Step(Func<DebugSnapshot> action)
+        readonly CheckBox ignoreInterrupts=new CheckBox{
+            Content="Ignore interrupts",Foreground=WpfUi.Ink,VerticalAlignment=VerticalAlignment.Center,
+            Margin=new Thickness(8,0,0,0),ToolTip="Step Into / Over: run detected interrupts to their return address. ISR code still runs."};
+        async Task Step(Func<bool,DebugSnapshot> action)
         {
-            stepping=new CancellationTokenSource();try{await Run(async()=>UpdateState(await Task.Run(action)));}
+            bool ignore=ignoreInterrupts.IsChecked==true;
+            stepping=new CancellationTokenSource();
+            try
+            {
+                await Run(async()=>{
+                    Exception failure=null;
+                    try{UpdateState(await Task.Run(()=>action(ignore)));}
+                    catch(Exception error){failure=error;}
+                    if(failure==null)return;
+                    if(session.Connected&&!DebugSession.IsConnectionLoss(failure))
+                        UpdateState(await Task.Run(()=>session.Snapshot()));
+                    throw failure;
+                });
+            }
             finally{stepping.Dispose();stepping=null;}
         }
         async Task ReadMemory()
@@ -927,18 +965,28 @@ namespace AurixDesktop
                 snapshot.State==1?"CPU0 running":"Disconnected";
             foreach(var pane in openFiles.Values)
             {
-                if(pane.PcLine!=0){pane.PcLine=0;pane.Refresh();}
+                pane.PcLine=0;
             }
             if(snapshot.State==3&&snapshot.Pc.HasValue&&map!=null)
             {
                 var location=map.At(snapshot.Pc.Value);if(location!=null){string path=map.ResolveFile(location.File,preferences.DebugSourceRoot);
-                    if(path!=null){if(path!=currentActualFile)OpenFile(path);source.PcLine=location.Line;source.GoTo(location.Line);}}
+                    if(path!=null)
+                    {
+                        if(path!=currentActualFile)OpenFile(path);
+                        WpfSourcePane stopped;
+                        if(openFiles.TryGetValue(path,out stopped)&&location.Line>0&&location.Line<=stopped.LineCount)
+                        {
+                            stopped.PcLine=location.Line;
+                            stopped.GoTo(location.Line);
+                        }
+                    }}
             }
             UpdateButtons();
         }
         void UpdateButtons()
         {
             if(connectButton==null)return;bool halted=session.Connected&&last.State==3;
+            ignoreInterrupts.IsEnabled=!working&&!recoveringConnection&&!closeRequested;
             connectButton.Content=session.Connected?"Disconnect":"Connect";
             connectButton.Background=session.Connected?WpfUi.Brush("#a83434"):WpfUi.Brush("#1769aa");
             foreach(var button in controls)button.IsEnabled=!working&&!recoveringConnection&&!closeRequested;
