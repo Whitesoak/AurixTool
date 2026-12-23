@@ -15,7 +15,7 @@ namespace AurixDesktop
 
     public static class Paths
     {
-        public const string ReleaseVersion = "3.2.0";
+        public const string ReleaseVersion = "3.3.0";
         public static readonly string Data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AurixTool");
         public static readonly string Settings = Path.Combine(Data, "settings.xml");
         public static readonly string Logs = Path.Combine(Data, "logs");
