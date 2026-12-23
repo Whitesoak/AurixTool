@@ -30,6 +30,10 @@ namespace AurixDesktop
         }
         public static DebugSourceMap Load(string elf,string configuredTool)
         {
+            return Load(elf,configuredTool,null);
+        }
+        internal static DebugSourceMap Load(string elf,string configuredTool,Action<int> progress)
+        {
             // GNU objdump decodes TASKING/GCC DWARF line programs, including file changes and end_sequence.
             var info=new ProcessStartInfo(Disassembler.Find(configuredTool),"--wide --dwarf=decodedline "+FlashPlan.Quote(elf))
             {UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};
@@ -39,16 +43,20 @@ namespace AurixDesktop
                 if(!process.WaitForExit(30000)){process.Kill();process.WaitForExit();throw new TimeoutException("ELF 源码行解析超时。");}
                 string text=output.GetAwaiter().GetResult(),errors=error.GetAwaiter().GetResult();
                 if(process.ExitCode!=0||!String.IsNullOrWhiteSpace(errors))throw new InvalidDataException("ELF 源码行解析失败："+errors.Trim());
-                return Parse(text,elf);
+                return Parse(text,elf,progress);
             }
         }
-        internal static DebugSourceMap Parse(string text,string elf)
+        internal static DebugSourceMap Parse(string text,string elf,Action<int> progress=null)
         {
             var result=new DebugSourceMap{ElfPath=Path.GetFullPath(elf),Lines=new List<SourceLocation>()};
             string unit="",currentFile="";var sequence=new List<SourceLocation>();
             var pattern=new Regex(@"^\s*(.+?)\s+(\d+|-)\s+(0x[0-9a-fA-F]+)(?:\s+(.*))?$");
-            foreach(string raw in text.Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries))
+            int nextReport=0;
+            var rowsText=text.Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries);
+            for(int i=0;i<rowsText.Length;i++)
             {
+                if(progress!=null&&i>=nextReport){progress((int)(90L*i/rowsText.Length));nextReport=i+Math.Max(1,rowsText.Length/90);}
+                string raw=rowsText[i];
                 string line=raw.Trim();
                 if(line.StartsWith("CU: ",StringComparison.Ordinal))
                 {
@@ -68,6 +76,7 @@ namespace AurixDesktop
                 sequence.Add(new SourceLocation{File=file,Line=number,Address=address,Statement=Regex.IsMatch(match.Groups[4].Value,@"\bx\b")});
             }
             Finish(sequence,null,result.Lines);
+            if(progress!=null)progress(90);
             result.ordered=result.Lines.OrderBy(l=>Canonical(l.Address)).ToArray();
             result.executable=result.Lines.GroupBy(l=>l.File,StringComparer.OrdinalIgnoreCase).ToDictionary(g=>g.Key,g=>g.GroupBy(l=>l.Line).ToDictionary(rows=>rows.Key,rows=>rows.OrderByDescending(l=>l.Statement).ThenBy(l=>l.Address).First()),StringComparer.OrdinalIgnoreCase);
             return result;
@@ -97,6 +106,12 @@ namespace AurixDesktop
             while(lo<hi){int mid=lo+(hi-lo)/2;if(Canonical(ordered[mid].Address)<=pc)lo=mid+1;else hi=mid;}
             if(lo==0)return null;
             var candidate=ordered[lo-1];return pc<candidate.End?candidate:null;
+        }
+        internal IEnumerable<string> Files {get{return executable.Keys;}}
+        internal bool IsExecutable(string file,int line)
+        {
+            Dictionary<int,SourceLocation> rows;
+            return file!=null&&executable.TryGetValue(file,out rows)&&rows.ContainsKey(line);
         }
         public SourceLocation BreakpointAt(string file,int line)
         {

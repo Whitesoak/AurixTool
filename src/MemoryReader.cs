@@ -303,7 +303,7 @@ namespace AurixDesktop
                 }finally{Marshal.FreeHGlobal(dataBuffer);Marshal.FreeHGlobal(tx);}
             }
         }
-        readonly Dictionary<string,RegisterInfo> debugRegisters=new Dictionary<string,RegisterInfo>();
+        readonly Dictionary<string,RegisterInfo> debugRegisters=new Dictionary<string,RegisterInfo>(StringComparer.OrdinalIgnoreCase);
         public uint ReadAddressRegister11(){return ReadDebugRegister("A11");}
         internal uint ReadDebugRegister(string name)
         {
@@ -319,11 +319,13 @@ namespace AurixDesktop
                     foreach(var group in groups)
                     {
                         var registers=Items<RegisterInfo>((ref uint n,IntPtr data)=>map(core,group.Id,0,ref n,data),"enumerate registers");
-                        found=registers.FirstOrDefault(r=>String.Equals(r.Name,name,StringComparison.OrdinalIgnoreCase)&&r.Bits==32&&r.ReadSideEffects==0);
-                        if(!String.IsNullOrEmpty(found.Name))break;
+                        // Cache descriptors, never values. Preserve the first safe match across groups.
+                        foreach(var r in registers)
+                            if(r.Bits==32&&r.ReadSideEffects==0&&!String.IsNullOrEmpty(r.Name)&&!debugRegisters.ContainsKey(r.Name))
+                                debugRegisters.Add(r.Name,r);
+                        if(debugRegisters.TryGetValue(name,out found))break;
                     }
                     if(String.IsNullOrEmpty(found.Name))throw new InvalidOperationException("MCD does not expose a safe CPU0 "+name+" register.");
-                    debugRegisters.Add(name,found);
                 }
                 IntPtr buffer=Marshal.AllocHGlobal(4),tx=Marshal.AllocHGlobal(Marshal.SizeOf(typeof(Transaction)));
                 try

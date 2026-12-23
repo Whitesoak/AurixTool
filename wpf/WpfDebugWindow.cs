@@ -38,6 +38,8 @@ namespace AurixDesktop
         int syntaxFirst=-1,syntaxLast=-1;
         double syntaxHorizontal=-1,syntaxVertical=-1;
         Regex searchPattern;
+        string patternText;
+        bool patternCase,patternRegex;
         int navigationRequest;
         readonly List<Tuple<double,int>> gutterLines=new List<Tuple<double,int>>();
         public event Action<int> BreakpointRequested;
@@ -69,8 +71,8 @@ namespace AurixDesktop
             code.FontFamily=new FontFamily("Consolas");code.FontSize=14;code.IsReadOnly=true;code.TextWrapping=TextWrapping.NoWrap;
             code.VerticalScrollBarVisibility=ScrollBarVisibility.Auto;code.HorizontalScrollBarVisibility=ScrollBarVisibility.Auto;
             code.AcceptsReturn=false;code.AcceptsTab=false;
-            code.AddHandler(ScrollViewer.ScrollChangedEvent,new ScrollChangedEventHandler((s,e)=>DrawGutter()));
-            code.SizeChanged+=(s,e)=>DrawGutter();code.SelectionChanged+=(s,e)=>DrawGutter();
+            code.AddHandler(ScrollViewer.ScrollChangedEvent,new ScrollChangedEventHandler((s,e)=>RequestDraw()));
+            code.SizeChanged+=(s,e)=>RequestDraw();IsVisibleChanged+=(s,e)=>RequestDraw();
             code.PreviewMouseLeftButtonDown+=(s,e)=>{if(e.ClickCount!=2)return;
                 int index=code.GetCharacterIndexFromPoint(e.GetPosition(code),true);
                 if(SelectIdentifierAt(index))e.Handled=true;};
@@ -83,9 +85,18 @@ namespace AurixDesktop
         public void SetText(string[] value)
         {
             navigationRequest++;
-            lines=value??new string[0];syntaxLines=WpfSyntaxColor.Parse(lines);syntaxFirst=-1;
+            lines=value??new string[0];syntaxFirst=-1;
+            syntaxLines=lines.Length>1000?null:WpfSyntaxColor.Parse(lines);
+            code.Foreground=syntaxLines==null?WpfUi.Ink:Brushes.Transparent;
             code.Text=String.Join("\n",lines);code.CaretIndex=0;
-            Dispatcher.BeginInvoke((Action)DrawGutter,DispatcherPriority.Background);
+            if(syntaxLines==null)ColorSource(lines);
+            RequestDraw();
+        }
+        async void ColorSource(string[] snapshot)
+        {
+            var parsed=await Task.Run(()=>WpfSyntaxColor.Parse(snapshot));
+            if(snapshot!=lines)return;
+            syntaxLines=parsed;code.Foreground=Brushes.Transparent;syntaxFirst=-1;RequestDraw();
         }
         public void GoTo(int line)
         {
@@ -118,7 +129,8 @@ namespace AurixDesktop
         public void Refresh(){DrawGutter();}
         void DrawSyntax()
         {
-            if(!IsLoaded||code.LineCount==0)return;
+            if(syntaxLines==null){syntaxMarks.Children.Clear();return;}
+            if(!IsVisible||!IsLoaded||code.LineCount==0)return;
             int first=Math.Max(0,code.GetFirstVisibleLineIndex()),last=Math.Min(lines.Length-1,code.GetLastVisibleLineIndex());
             if(first==syntaxFirst&&last==syntaxLast&&Math.Abs(code.HorizontalOffset-syntaxHorizontal)<0.01&&Math.Abs(code.VerticalOffset-syntaxVertical)<0.01)return;
             syntaxFirst=first;syntaxLast=last;syntaxHorizontal=code.HorizontalOffset;syntaxVertical=code.VerticalOffset;
@@ -158,6 +170,8 @@ namespace AurixDesktop
         }
         public void SetSearch(string query,bool matchCase,bool regex)
         {
+            if(patternText==query&&patternCase==matchCase&&patternRegex==regex)return;
+            patternText=query;patternCase=matchCase;patternRegex=regex;
             searchPattern=null;
             if(!String.IsNullOrEmpty(query))
                 try{searchPattern=new Regex(regex?query:Regex.Escape(query),RegexOptions.CultureInvariant|(matchCase?RegexOptions.None:RegexOptions.IgnoreCase),TimeSpan.FromMilliseconds(200));}
@@ -167,7 +181,7 @@ namespace AurixDesktop
         void DrawSearchHighlights()
         {
             searchMarks.Children.Clear();
-            if(!IsLoaded||searchPattern==null||code.LineCount==0)return;
+            if(!IsVisible||!IsLoaded||searchPattern==null||code.LineCount==0)return;
             int first=Math.Max(0,code.GetFirstVisibleLineIndex()),last=Math.Min(lines.Length-1,code.GetLastVisibleLineIndex());
             for(int line=first;line<=last;line++)
             {
@@ -188,7 +202,13 @@ namespace AurixDesktop
                 catch(RegexMatchTimeoutException){}
             }
         }
-        bool drawingGutter;
+        bool drawingGutter,drawQueued;
+        void RequestDraw()
+        {
+            if(drawQueued||!IsVisible)return;
+            drawQueued=true;
+            Dispatcher.BeginInvoke(new Action(()=>{drawQueued=false;DrawGutter();}),DispatcherPriority.Render);
+        }
         void DrawGutter()
         {
             if(drawingGutter)return;
@@ -198,7 +218,12 @@ namespace AurixDesktop
         }
         void RenderGutter()
         {
-            if(!IsLoaded||code.LineCount==0)return;
+            if(!IsVisible||!IsLoaded||code.LineCount==0)return;
+            var viewer=code.Template.FindName("PART_ContentHost",code) as ScrollViewer;
+            var presenter=viewer==null?null:viewer.Template.FindName("PART_ScrollContentPresenter",viewer) as FrameworkElement;
+            var area=presenter==null?new Rect(code.RenderSize):new Rect(presenter.TranslatePoint(new Point(),syntaxMarks),presenter.RenderSize);
+            syntaxMarks.Clip=searchMarks.Clip=new RectangleGeometry(area);
+            gutter.Clip=new RectangleGeometry(new Rect(0,area.Y,62,area.Height));
             DrawSyntax();
             DrawSearchHighlights();
             gutter.Children.Clear();gutterLines.Clear();
@@ -228,7 +253,7 @@ namespace AurixDesktop
         }
     }
 
-    internal sealed class WpfDebugWindow : Window
+    internal sealed partial class WpfDebugWindow : Window
     {
         internal static WpfDebugWindow ActiveWindow;
         readonly Preferences preferences;
@@ -237,7 +262,8 @@ namespace AurixDesktop
         readonly DebugSession session;
         readonly DispatcherTimer poll=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(400)};
         readonly TreeView projects=new TreeView();
-        readonly WpfTabs documents=new WpfTabs(),rightTabs=new WpfTabs();
+        readonly WpfTabs documents=new WpfTabs(true);
+        readonly DebugDock dock;
         readonly TextBox elfPath=WpfUi.Input(),entry=WpfUi.Input("main"),console=new TextBox(),address=WpfUi.Input("A0000000"),length=WpfUi.Input("100");
         readonly TextBlock state=WpfUi.Text("Disconnected",13,true);
         WpfSourcePane source=new WpfSourcePane();
@@ -254,12 +280,9 @@ namespace AurixDesktop
         readonly Dictionary<string,string> actualToMap=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
         readonly Dictionary<string,TreeViewItem> projectRoots=new Dictionary<string,TreeViewItem>(StringComparer.OrdinalIgnoreCase);
         readonly HashSet<string> closedProjects=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        readonly Dictionary<string,int> scrollLines=new Dictionary<string,int>(StringComparer.OrdinalIgnoreCase);
         readonly Dictionary<string,WpfSourcePane> openFiles=new Dictionary<string,WpfSourcePane>(StringComparer.OrdinalIgnoreCase);
         readonly Dictionary<string,string> mapKeys=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
-        readonly Dictionary<int,uint> executable=new Dictionary<int,uint>();
-        readonly List<Button> controls=new List<Button>();
-        Button connectButton,startButton,continueButton,pauseButton,intoButton,overButton,returnButton;
+        Button connectButton,startButton,continueButton,pauseButton,intoButton,overButton,returnButton,instructionButton,importButton;
         ElfSymbols symbols;DebugSourceMap map;DebugSnapshot last=new DebugSnapshot();
         string currentMapFile,currentActualFile;
         bool working,polling,closing,closeRequested,refreshingExpressions,recoveringConnection;
@@ -274,33 +297,43 @@ namespace AurixDesktop
             preferences=value;save=persist;externalLog=log;session=new DebugSession(target??new McdDebugTarget(Log));
             address.Text=String.IsNullOrWhiteSpace(preferences.ReadAddress)?"A0000000":preferences.ReadAddress;
             length.Text=String.IsNullOrWhiteSpace(preferences.ReadLength)?"100":preferences.ReadLength;
-            Title="Aurix Workbench · Debug";Width=800;Height=600;MinWidth=760;MinHeight=550;
+            Title="Aurix Workbench · Debug";Width=Math.Min(1500,SystemParameters.WorkArea.Width*0.94);
+            Height=Math.Min(940,SystemParameters.WorkArea.Height*0.92);MinWidth=760;MinHeight=550;
+            UseLayoutRounding=true;
+            Resources[typeof(ScrollBar)]=Scrollbars();
+            Resources[SystemColors.ControlBrushKey]=WpfUi.Side;
             WpfUi.DarkTitlebar(this);
             Background=WpfUi.Window;Foreground=WpfUi.Ink;FontFamily=new FontFamily("Segoe UI");WindowStartupLocation=WindowStartupLocation.CenterOwner;
-            var root=new Grid{Margin=new Thickness(7)};root.RowDefinitions.Add(new RowDefinition{Height=new GridLength(148)});
-            root.RowDefinitions.Add(new RowDefinition{Height=new GridLength(1,GridUnitType.Star)});
-            root.RowDefinitions.Add(new RowDefinition{Height=new GridLength(5)});root.RowDefinitions.Add(new RowDefinition{Height=new GridLength(120)});Content=root;
+            dock=new DebugDock(documents);
+            var root=new Grid{Margin=new Thickness(4)};Content=root;
+            root.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
+            root.RowDefinitions.Add(new RowDefinition());
+            root.RowDefinitions.Add(new RowDefinition{Height=new GridLength(24)});
             BuildToolbar(root);BuildWorkspace(root);
-            var splitter=new GridSplitter{Height=5,HorizontalAlignment=HorizontalAlignment.Stretch,Background=WpfUi.Line};Grid.SetRow(splitter,2);root.Children.Add(splitter);
-            console.IsReadOnly=true;console.TextWrapping=TextWrapping.NoWrap;console.VerticalScrollBarVisibility=ScrollBarVisibility.Auto;
-            console.Background=WpfUi.Editor;console.Foreground=WpfUi.Ink;console.BorderThickness=new Thickness(0);
-            console.FontFamily=new FontFamily("Consolas");console.FontSize=12;console.Padding=new Thickness(9);
-            var bottom=new WpfTabs();bottom.Add("CONSOLE",console);
-            var bottomCard=WpfUi.Card(bottom,5);Grid.SetRow(bottomCard,3);root.Children.Add(bottomCard);
-            documents.SelectedChanged+=path=>{WpfSourcePane pane;if(openFiles.TryGetValue(path,out pane)){
-                source=pane;currentActualFile=path;mapKeys.TryGetValue(path,out currentMapFile);
-                source.SetSearch(searchText,searchMatchCase,searchRegex);RebuildExecutable();}else{currentActualFile=null;currentMapFile=null;}};
+            documents.SelectedChanged+=path=>{
+                if(!navigating)RememberPosition();
+                WpfSourcePane pane;
+                if(openFiles.TryGetValue(path,out pane))
+                {
+                    source=pane;currentActualFile=path;mapKeys.TryGetValue(path,out currentMapFile);
+                    source.SetSearch(searchText,searchMatchCase,searchRegex);source.Refresh();
+                }
+                else{currentActualFile=null;currentMapFile=null;}
+                UpdateOutline();
+            };
             documents.PageClosed+=path=>{openFiles.Remove(path);mapKeys.Remove(path);};
             projects.SelectedItemChanged+=(s,e)=>{var node=e.NewValue as TreeViewItem;if(node==null)return;
                 string path=node.Tag as string;if(path!=null&&File.Exists(path))OpenFile(path);};
             poll.Tick+=async(s,e)=>await Poll();
-            Loaded+=async(s,e)=>{ActiveWindow=this;BuildProjects();string path=preferences.DebugElf;
+            Loaded+=async(s,e)=>{ActiveWindow=this;string path=preferences.DebugElf;
                 if(String.IsNullOrWhiteSpace(path))path=preferences.SymbolsElf;
-                if(!String.IsNullOrWhiteSpace(path)&&File.Exists(path))await LoadElf(path);poll.Start();};
+                if(!String.IsNullOrWhiteSpace(path)&&File.Exists(path))await LoadElf(path);
+                if(closeRequested)return;
+                if(map==null)BuildProjects();poll.Start();};
             Closing+=async(s,e)=>{
                 if(closing)return;
                 e.Cancel=true;if(closeRequested)return;
-                closeRequested=true;poll.Stop();UpdateButtons();
+                closeRequested=true;poll.Stop();expressionSearchDelay.Stop();if(stepping!=null)stepping.Cancel();UpdateButtons();
                 try
                 {
                     var wait=System.Diagnostics.Stopwatch.StartNew();
@@ -317,55 +350,19 @@ namespace AurixDesktop
                 catch(Exception error){Log("Disconnect: "+error.Message);}
                 finally
                 {
-                    try{preferences.DebugEntry=entry.Text;preferences.ReadAddress=address.Text.Trim();preferences.ReadLength=length.Text.Trim();save();}
+                    try{preferences.DebugLayout=dock.Save();preferences.DebugEntry=entry.Text;preferences.ReadAddress=address.Text.Trim();preferences.ReadLength=length.Text.Trim();save();}
                     catch(Exception error){Log("Save settings: "+error.Message);}
                     closing=true;var scheduledClose=Dispatcher.BeginInvoke((Action)(()=>Close()),DispatcherPriority.Background);
                 }
             };
             Closed+=(s,e)=>{if(ActiveWindow==this)ActiveWindow=null;};
-            KeyDown+=(s,e)=>{if(e.Key==Key.F9){e.Handled=true;BeginToggle();}else if(e.Key==Key.F5&&continueButton.IsEnabled){e.Handled=true;continueButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));}};
+            KeyDown+=DebugKeyDown;
             PreviewKeyDown+=(s,e)=>{if(e.Key==Key.F&&(Keyboard.Modifiers&ModifierKeys.Control)!=0){e.Handled=true;OpenSearch((Keyboard.Modifiers&ModifierKeys.Shift)!=0);}};
             PreviewMouseWheel+=(s,e)=>{if((Keyboard.Modifiers&ModifierKeys.Control)==0)return;
                 var element=e.OriginalSource as DependencyObject;
                 while(element!=null&&!(element is ScrollViewer))element=VisualTreeHelper.GetParent(element);
                 var viewer=element as ScrollViewer;if(viewer==null)return;
                 viewer.ScrollToHorizontalOffset(viewer.HorizontalOffset-(e.Delta/120.0)*45);e.Handled=true;};
-        }
-        void BuildToolbar(Grid root)
-        {
-            var top=new Grid();top.RowDefinitions.Add(new RowDefinition{Height=new GridLength(26)});
-            top.RowDefinitions.Add(new RowDefinition{Height=new GridLength(40)});
-            top.RowDefinitions.Add(new RowDefinition{Height=new GridLength(43)});top.RowDefinitions.Add(new RowDefinition{Height=new GridLength(31)});
-            Grid.SetRow(top,0);root.Children.Add(top);
-            var menuBar=new StackPanel{Orientation=Orientation.Horizontal,Background=WpfUi.Window};
-            MenuButton(menuBar,"File",Tuple.Create("Open Project...",(Action)(()=>ImportProject())),
-                Tuple.Create("Close Project",(Action)(()=>RemoveProject())));
-            MenuButton(menuBar,"View",Tuple.Create("Search                         Ctrl+F",(Action)(()=>OpenSearch(false))),
-                Tuple.Create("Search in Projects   Ctrl+Shift+F",(Action)(()=>OpenSearch(true))));
-            top.Children.Add(menuBar);
-            var pick=new Grid();pick.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(36)});
-            pick.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
-            pick.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(82)});
-            pick.Children.Add(WpfUi.Text("ELF",12,true));elfPath.IsReadOnly=true;elfPath.Margin=new Thickness(0,1,8,3);Grid.SetColumn(elfPath,1);pick.Children.Add(elfPath);
-            var import=WpfUi.Button("Import");import.Padding=new Thickness(9,5,9,5);import.Margin=new Thickness(0,1,0,3);import.ToolTip="Import ELF";
-            import.Click+=async(s,e)=>{var dialog=new OpenFileDialog{Filter="ELF (*.elf)|*.elf",CheckFileExists=true};if(dialog.ShowDialog()==true)await LoadElf(dialog.FileName);};
-            Grid.SetColumn(import,2);pick.Children.Add(import);
-            Grid.SetRow(pick,1);top.Children.Add(pick);
-            var bar=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};Grid.SetRow(bar,2);top.Children.Add(bar);
-            bar.Children.Add(WpfUi.Text("Entry",12,true));entry.Width=125;entry.Margin=new Thickness(6,0,6,0);
-            entry.Text=String.IsNullOrWhiteSpace(preferences.DebugEntry)?"main":preferences.DebugEntry;bar.Children.Add(entry);
-            var choose=WpfUi.Button("Pick");choose.Padding=new Thickness(7,4,7,4);choose.ToolTip="Select entry";choose.Click+=(s,e)=>ChooseEntry();bar.Children.Add(choose);
-            connectButton=Tool(bar,"Connect",async()=>{if(session.Connected){await Run(async()=>{await Task.Run(()=>session.Disconnect());UpdateState(new DebugSnapshot());});}
-                else await Run(async()=>UpdateState(await Task.Run(()=>session.Connect(preferences.DasPort))));});
-            startButton=Tool(bar,"▶",Start);startButton.ToolTip="Start from entry";
-            continueButton=Tool(bar,"▷",async()=>await Run(async()=>UpdateState(await Task.Run(()=>session.Continue()))));continueButton.ToolTip="Continue";
-            pauseButton=Tool(bar,"Ⅱ",async()=>await Run(async()=>UpdateState(await Task.Run(()=>session.Pause()))));pauseButton.ToolTip="Pause";
-            intoButton=Tool(bar,"↓",async()=>await Step(ignore=>session.Step(true,map,stepping.Token,ignore)));intoButton.ToolTip="Step Into";
-            overButton=Tool(bar,"⇥",async()=>await Step(ignore=>session.StepOver(map,stepping.Token,ignore)));overButton.ToolTip="Step Over";
-            returnButton=Tool(bar,"↰",async()=>await Step(ignore=>session.StepReturn(stepping.Token)));returnButton.ToolTip="Step Return";
-            bar.Children.Add(ignoreInterrupts);
-            state.Foreground=WpfUi.Blue;state.Margin=new Thickness(2,4,0,0);Grid.SetRow(state,3);top.Children.Add(state);
-            UpdateButtons();
         }
         Button MenuButton(Panel parent,string title,params Tuple<string,Action>[] actions)
         {
@@ -410,7 +407,7 @@ namespace AurixDesktop
             {
                 searchWindow=new WpfSourceSearch(this,()=>currentActualFile,()=>projectRoots.Keys.ToList(),hit=>{
                     if(!File.Exists(hit.File))return;
-                    OpenFile(hit.File);source.SetSearch(searchText,searchMatchCase,searchRegex);source.GoTo(hit.Line,hit.Column,hit.Length);Activate();
+                    Navigate(hit.File,hit.Line,hit.Column,hit.Length);Activate();
                 });
                 searchWindow.SearchChanged+=(text,matchCase,regex)=>{searchText=text;searchMatchCase=matchCase;searchRegex=regex;
                     foreach(var pane in openFiles.Values)pane.SetSearch(text,matchCase,regex);};
@@ -418,21 +415,8 @@ namespace AurixDesktop
             }
             searchWindow.ShowScope(global,currentActualFile==null?null:source.SelectedSearchText);
         }
-        Button Tool(Panel parent,string label,Func<Task> action)
-        {
-            var button=WpfUi.Button(label);button.Padding=new Thickness(6,4,6,4);button.MinWidth=30;button.Margin=new Thickness(0,0,3,0);button.Click+=async(s,e)=>{try{await action();}catch(Exception error){Report(error);}};
-            parent.Children.Add(button);controls.Add(button);return button;
-        }
         void BuildWorkspace(Grid root)
         {
-            var area=new Grid();area.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(125)});
-            area.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(5)});
-            area.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
-            area.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(5)});
-            area.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(385)});
-            Grid.SetRow(area,1);root.Children.Add(area);
-            var left=new DockPanel{Background=WpfUi.Side};var title=WpfUi.Text("  PROJECT",12,true);title.Height=34;
-            DockPanel.SetDock(title,Dock.Top);left.Children.Add(title);
             projects.Background=WpfUi.Side;projects.Foreground=WpfUi.Ink;projects.BorderThickness=new Thickness(0);projects.FontSize=13;
             projects.ContextMenu=PopupMenu(MenuAction("Open Project...",()=>ImportProject()),MenuAction("Close Project",()=>RemoveProject()));
             projects.PreviewMouseRightButtonDown+=(s,e)=>{
@@ -440,18 +424,15 @@ namespace AurixDesktop
                 while(node!=null&&!(node is TreeViewItem))node=VisualTreeHelper.GetParent(node);
                 var item=node as TreeViewItem;if(item!=null)item.IsSelected=true;
             };
-            left.Children.Add(projects);area.Children.Add(WpfUi.Card(left,6));
-            var leftSplit=new GridSplitter{Width=5,HorizontalAlignment=HorizontalAlignment.Stretch,Background=WpfUi.Window};
-            Grid.SetColumn(leftSplit,1);area.Children.Add(leftSplit);
-            documents.Add("Welcome",new Border{Background=WpfUi.Editor,Child=new TextBlock{Text="Import an ELF or select a source file in PROJECT.",Foreground=WpfUi.Muted,Margin=new Thickness(24)}});
-            var documentCard=WpfUi.Card(documents,6);Grid.SetColumn(documentCard,2);area.Children.Add(documentCard);
-            var rightSplit=new GridSplitter{Width=5,HorizontalAlignment=HorizontalAlignment.Stretch,Background=WpfUi.Window};
-            Grid.SetColumn(rightSplit,3);area.Children.Add(rightSplit);
-            BuildRightPane();var rightCard=WpfUi.Card(rightTabs,6);Grid.SetColumn(rightCard,4);area.Children.Add(rightCard);
+            documents.Add("Welcome",Welcome());
+            dock.Register("Project",projects);
+            BuildRightPane();BuildViews();
+            dock.Restore(preferences.DebugLayout);dock.Changed+=QueueInspectors;
+            Grid.SetRow(dock,1);root.Children.Add(dock);
         }
         void BuildRightPane()
         {
-            var memory=new StackPanel{Margin=new Thickness(12)};
+            var memory=new StackPanel{Margin=new Thickness(12),MinWidth=315};
             memory.Children.Add(WpfUi.Text("Flash / RAM",14,true));
             var row=new StackPanel{Orientation=Orientation.Horizontal,Margin=new Thickness(0,14,0,10)};
             address.Width=120;length.Width=72;length.Margin=new Thickness(8,0,8,0);row.Children.Add(address);row.Children.Add(length);
@@ -469,18 +450,16 @@ namespace AurixDesktop
             memory.Children.Add(memoryOutput);
             var locationsTitle=WpfUi.Text("ELF flash locations",12,true);locationsTitle.Margin=new Thickness(0,12,0,6);memory.Children.Add(locationsTitle);
             memory.Children.Add(elfLocations);
-            rightTabs.Add("Flash / RAM",new ScrollViewer{Content=memory,VerticalScrollBarVisibility=ScrollBarVisibility.Auto});
+            dock.Register("Flash / RAM",new ScrollViewer{Content=memory,HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,VerticalScrollBarVisibility=ScrollBarVisibility.Auto});
             var symbolPanel=new DockPanel{Margin=new Thickness(5)};
-            var buttons=new StackPanel{Orientation=Orientation.Horizontal,Margin=new Thickness(0,0,0,5)};
-            var refresh=ExpressionButton("↻","Refresh expressions");refresh.Click+=async(s,e)=>await RefreshExpressions();buttons.Children.Add(refresh);
-            var addExpression=ExpressionButton("+","Add expression");addExpression.Click+=(s,e)=>InsertExpressionEditor();buttons.Children.Add(addExpression);
-            var removeExpression=ExpressionButton("×","Remove selected expression");removeExpression.Click+=(s,e)=>RemoveSelectedExpression();buttons.Children.Add(removeExpression);
-            var clearExpressions=ExpressionButton("××","Remove all expressions");clearExpressions.Click+=(s,e)=>{expressionRoots.Clear();expressions.Items.Clear();};buttons.Children.Add(clearExpressions);
+            var buttons=new DockPanel{Margin=new Thickness(0,0,0,5)};
+            var refresh=DebugIcons.Button("Refresh","Refresh expressions");refresh.Click+=async(s,e)=>await RefreshExpressions();buttons.Children.Add(refresh);
+            var addExpression=DebugIcons.Button("Add","Add expression");addExpression.Click+=(s,e)=>InsertExpressionEditor();buttons.Children.Add(addExpression);
+            var removeExpression=DebugIcons.Button("Remove","Remove selected expression");removeExpression.Click+=(s,e)=>RemoveSelectedExpression();buttons.Children.Add(removeExpression);
+            var clearExpressions=DebugIcons.Button("Clear","Remove all expressions");clearExpressions.Click+=(s,e)=>{expressionRoots.Clear();expressions.Items.Clear();};buttons.Children.Add(clearExpressions);
             DockPanel.SetDock(buttons,Dock.Top);symbolPanel.Children.Add(buttons);
-            var searchLabel=WpfUi.Text("Search ELF signals",11,false);searchLabel.Margin=new Thickness(1,1,0,3);
-            DockPanel.SetDock(searchLabel,Dock.Top);symbolPanel.Children.Add(searchLabel);
             expressionSearch.ToolTip="Search ELF variable or member name, then press Enter or double-click a result";
-            expressionSearch.Margin=new Thickness(0,0,0,4);
+            expressionSearch.Margin=new Thickness(6,0,0,0);expressionSearch.Padding=new Thickness(6,3,6,3);
             expressionSearch.TextChanged+=(s,e)=>{expressionSearchVersion++;expressionMatches.Items.Clear();expressionMatches.Visibility=Visibility.Collapsed;
                 expressionSearchDelay.Stop();expressionSearchDelay.Start();};
             expressionSearch.KeyDown+=async(s,e)=>{if(e.Key!=Key.Enter)return;e.Handled=true;
@@ -488,7 +467,7 @@ namespace AurixDesktop
                 if(!KnownExpression(name)&&expressionMatches.Items.Count>0)name=expressionMatches.Items[0] as string;
                 if(!String.IsNullOrEmpty(name))await AddExpression(name,expressionRoots.Count,new TreeViewItem());};
             expressionSearchDelay.Tick+=async(s,e)=>{expressionSearchDelay.Stop();await UpdateExpressionMatches();};
-            DockPanel.SetDock(expressionSearch,Dock.Top);symbolPanel.Children.Add(expressionSearch);
+            buttons.Children.Add(SearchBox(expressionSearch,"Search ELF signals"));
             expressionMatches.Height=118;expressionMatches.Visibility=Visibility.Collapsed;
             expressionMatches.Background=WpfUi.Editor;expressionMatches.Foreground=WpfUi.Ink;
             expressionMatches.BorderBrush=WpfUi.Line;expressionMatches.FontFamily=new FontFamily("Consolas");expressionMatches.FontSize=11;
@@ -498,20 +477,28 @@ namespace AurixDesktop
             var header=ExpressionRow("Expression","Value","Address","Type",true);
             DockPanel.SetDock(header,Dock.Top);symbolPanel.Children.Add(header);
             expressions.Background=WpfUi.Editor;expressions.Foreground=WpfUi.Ink;expressions.BorderThickness=new Thickness(0);
-            expressions.FontFamily=new FontFamily("Consolas");expressions.FontSize=10;
-            expressions.SetValue(ScrollViewer.HorizontalScrollBarVisibilityProperty,ScrollBarVisibility.Hidden);
+            expressions.FontFamily=new FontFamily("Consolas");expressions.FontSize=12;
+            expressions.SetValue(ScrollViewer.HorizontalScrollBarVisibilityProperty,ScrollBarVisibility.Auto);
+            expressions.AddHandler(ScrollViewer.ScrollChangedEvent,new ScrollChangedEventHandler((s,e)=>{
+                if(e.HorizontalChange!=0)header.RenderTransform=new TranslateTransform(-e.HorizontalOffset,0);
+            }));
             expressions.Resources[SystemColors.HighlightBrushKey]=WpfUi.Brush("#174d7a");
             expressions.Resources[SystemColors.InactiveSelectionHighlightBrushKey]=WpfUi.Brush("#174d7a");
             expressions.Resources[SystemColors.HighlightTextBrushKey]=WpfUi.Ink;
             expressions.Resources[SystemColors.InactiveSelectionHighlightTextBrushKey]=WpfUi.Ink;
+            var detail=OutputBox();detail.Visibility=Visibility.Collapsed;detail.Height=70;
+            detail.BorderThickness=new Thickness(0,1,0,0);detail.BorderBrush=WpfUi.Line;
+            detail.TextWrapping=TextWrapping.Wrap;detail.FontSize=12;
+            expressions.SelectedItemChanged+=(s,e)=>{
+                var node=e.NewValue as TreeViewItem;var item=node==null?null:node.Tag as ExpressionItem;
+                detail.Visibility=item==null?Visibility.Collapsed:Visibility.Visible;
+                if(item!=null)detail.Text=item.Name+" = "+item.Value+Environment.NewLine+item.Address+"   "+item.Type;
+            };
+            expressions.KeyDown+=(s,e)=>{if(e.Key==Key.Delete&&!(e.OriginalSource is TextBox)){RemoveSelectedExpression();e.Handled=true;}};
+            DockPanel.SetDock(detail,Dock.Bottom);symbolPanel.Children.Add(detail);
             symbolPanel.Children.Add(expressions);
-            rightTabs.Add("Expressions",symbolPanel);
-            var breakpointPanel=new DockPanel{Margin=new Thickness(8)};var remove=WpfUi.Button("Remove Selected");
-            remove.Click+=async(s,e)=>{var selected=breakpoints.SelectedItem as DebugBreakpoint;if(selected==null)return;
-                await Run(async()=>{UpdateState(await Task.Run(()=>session.ChangeBreakpoints(()=>session.Remove(selected))));UpdateBreakpoints();source.Refresh();});};
-            DockPanel.SetDock(remove,Dock.Bottom);breakpointPanel.Children.Add(remove);
-            breakpoints.Background=WpfUi.Editor;breakpoints.Foreground=WpfUi.Ink;breakpoints.BorderThickness=new Thickness(0);breakpointPanel.Children.Add(breakpoints);
-            rightTabs.Add("Breakpoints",breakpointPanel);
+            dock.Register("Expressions",symbolPanel);
+            dock.Register("Breakpoints",BreakpointView());
         }
         async Task UpdateExpressionMatches()
         {
@@ -522,33 +509,34 @@ namespace AurixDesktop
             expressionMatches.Items.Clear();foreach(string path in found)expressionMatches.Items.Add(path);
             expressionMatches.Visibility=found.Count==0?Visibility.Collapsed:Visibility.Visible;
         }
-        Button ExpressionButton(string icon,string hint)
-        {
-            var button=WpfUi.Button(icon);button.Width=31;button.Height=29;button.MinHeight=29;
-            button.Padding=new Thickness(0);button.Margin=new Thickness(0,0,2,0);
-            button.FontSize=icon=="××"?13:17;button.Foreground=WpfUi.Blue;button.ToolTip=hint;
-            return button;
-        }
-        Grid ExpressionRow(string name,string value,string addressText,string type,bool header=false)
+        Grid ExpressionRow(string name,string value,string addressText,string type,bool header=false,int depth=0)
         {
             var row=new Grid{Height=header?24:23,Background=header?WpfUi.Brush("#263e54"):Brushes.Transparent};
-            foreach(int width in new[]{header?140:120,60,90,85})row.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(width)});
+            foreach(int width in new[]{header?164:Math.Max(60,144-depth*20),80,86,102})row.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(width)});
             string[] cells={name,value,addressText,type};
             for(int i=0;i<cells.Length;i++)
             {
-                var text=WpfUi.Text(cells[i]??"",header?10:9,header);text.FontFamily=new FontFamily("Consolas");
+                var text=WpfUi.Text(cells[i]??"",header?11:12,header);text.FontFamily=new FontFamily("Consolas");
                 text.Foreground=header?WpfUi.Brush("#b7d8f4"):WpfUi.Ink;
                 text.Margin=new Thickness(3,0,4,0);text.TextTrimming=TextTrimming.CharacterEllipsis;
                 text.ToolTip=cells[i];Grid.SetColumn(text,i);row.Children.Add(text);
             }
             return row;
         }
-        TreeViewItem ExpressionNode(ExpressionItem item,string label,HashSet<string> expanded)
+        TreeViewItem ExpressionNode(ExpressionItem item,string label,HashSet<string> expanded,int depth=0)
         {
-            var node=new TreeViewItem{Header=ExpressionRow(label,item.Value,item.Address,item.Type),Tag=item,
+            var node=new TreeViewItem{Header=ExpressionRow(label,item.Value,item.Address,item.Type,false,depth),Tag=item,
                 Foreground=WpfUi.Ink,Background=WpfUi.Editor,FontSize=11,Padding=new Thickness(0),Margin=new Thickness(0)};
-            node.IsExpanded=expanded.Contains(item.Name);
-            foreach(var child in item.Children)node.Items.Add(ExpressionNode(child,child.Name.Substring(item.Name.Length).TrimStart('.'),expanded));
+            if(item.Children.Count!=0)
+            {
+                node.Items.Add("…");
+                node.Expanded+=(s,e)=>{
+                    if(e.OriginalSource!=node||!(node.Items[0] is string))return;
+                    node.Items.Clear();
+                    foreach(var child in item.Children)node.Items.Add(ExpressionNode(child,child.Name.Substring(item.Name.Length).TrimStart('.'),expanded,depth+1));
+                };
+                node.IsExpanded=expanded.Contains(item.Name);
+            }
             return node;
         }
         void SaveExpanded(ItemsControl parent,HashSet<string> names)
@@ -618,7 +606,7 @@ namespace AurixDesktop
             var exact=decoded.FirstOrDefault(x=>x.Field.Equals(name,StringComparison.OrdinalIgnoreCase));
             var children=decoded.Where(x=>IsDescendant(x.Field,name)).ToArray();
             if(exact==null&&children.Length==0&&!name.Equals(variable.Name,StringComparison.OrdinalIgnoreCase))return null;
-            var root=new ExpressionItem{Name=name,Value=exact==null&&children.Length>0?"{…}":exact==null?"":exact.Value,
+            var root=new ExpressionItem{Name=name,Value=exact==null&&children.Length>0?"{…}":exact==null?"":read?exact.Value:"—",
                 Address=exact==null?(name.Equals(variable.Name,StringComparison.OrdinalIgnoreCase)?"0x"+variable.Address.ToString("X8"):children.Length==0?"":children[0].Address):exact.Address,
                 Type=exact==null?(name.Equals(variable.Name,StringComparison.OrdinalIgnoreCase)?variable.TypeName:"struct"):exact.Type};
             var nodes=new Dictionary<string,ExpressionItem>(StringComparer.OrdinalIgnoreCase){{name,root}};
@@ -635,7 +623,7 @@ namespace AurixDesktop
                     if(!nodes.TryGetValue(path,out node))
                     {
                         bool leaf=suffix.Length==0;
-                        node=new ExpressionItem{Name=path,Value=leaf?row.Value:"{…}",Address=row.Address,
+                        node=new ExpressionItem{Name=path,Value=leaf?(read?row.Value:"—"):"{…}",Address=row.Address,
                             Type=leaf?row.Type:(suffix.StartsWith("[")?"array":"struct")};
                         nodes.Add(path,node);nodes[prefix].Children.Add(node);
                     }
@@ -662,7 +650,7 @@ namespace AurixDesktop
         }
         TreeViewItem FolderNode(string path)
         {
-            var node=new TreeViewItem{Header=Path.GetFileName(path.TrimEnd('\\','/')),Tag=path,Foreground=WpfUi.Ink};
+            var node=new TreeViewItem{Header=DebugIcons.Caption("Project",Path.GetFileName(path.TrimEnd('\\','/')),14),Tag=path,Foreground=WpfUi.Ink};
             node.Items.Add(new TreeViewItem{Header="…"});
             node.Expanded+=(s,e)=>{if(e.OriginalSource!=node)return;LoadFolder(node,path);};
             node.MouseDoubleClick+=(s,e)=>{if(e.OriginalSource==node){node.IsExpanded=!node.IsExpanded;e.Handled=true;}};
@@ -680,12 +668,13 @@ namespace AurixDesktop
                     node.Items.Add(FolderNode(folder));
                 }
                 foreach(string file in Directory.GetFiles(path).Where(x=>new[]{".c",".h",".cpp",".hpp",".s"}.Contains(Path.GetExtension(x),StringComparer.OrdinalIgnoreCase)).OrderBy(x=>x))
-                    node.Items.Add(new TreeViewItem{Header=Path.GetFileName(file),Tag=file,Foreground=WpfUi.Ink});
+                    node.Items.Add(new TreeViewItem{Header=DebugIcons.Caption("File",Path.GetFileName(file),14),Tag=file,Foreground=WpfUi.Ink});
             }
             catch(Exception error){Log("Project: "+error.Message);}
         }
         void ImportProject()
         {
+            if(loading){Log("Wait for the ELF load to finish before changing the project root.");return;}
             using(var picker=new System.Windows.Forms.FolderBrowserDialog{Description="Select project folder"})
                 if(picker.ShowDialog()==System.Windows.Forms.DialogResult.OK)
                 {
@@ -697,30 +686,14 @@ namespace AurixDesktop
         }
         void RemoveProject()
         {
+            if(loading)return;
             var item=projects.SelectedItem as TreeViewItem;while(item!=null&&item.Parent is TreeViewItem)item=(TreeViewItem)item.Parent;
             string path=item==null?(projectRoots.Count==1?projectRoots.Keys.FirstOrDefault():null):item.Tag as string;
             if(path==null||!projectRoots.ContainsKey(path)){Log("Select a project in PROJECT to close it.");return;}
             closedProjects.Add(path);
             if(preferences.DebugProjects!=null)preferences.DebugProjects.RemoveAll(x=>String.Equals(x,path,StringComparison.OrdinalIgnoreCase));
             if(String.Equals(preferences.DebugSourceRoot,path,StringComparison.OrdinalIgnoreCase))preferences.DebugSourceRoot="";
-            save();BuildProjects();
-        }
-        async Task LoadElf(string path)
-        {
-            if(session.Connected){Report(new InvalidOperationException("Disconnect Debug before changing ELF."));return;}
-            await Run(async()=>{
-                var loaded=await Task.Run(()=>ElfSymbols.Load(path));var mapping=await Task.Run(()=>DebugSourceMap.Load(path,preferences.Objdump));
-                var locations=await Task.Run(()=>ElfFlashLayout.Read(path));
-                symbols=loaded;map=mapping;preferences.DebugElf=path;closedProjects.Clear();save();elfPath.Text=path;
-                foreach(string opened in openFiles.Keys.ToArray())documents.Remove(opened);
-                expressionRoots.Clear();expressions.Items.Clear();expressionSearch.Text="";expressionMatches.Items.Clear();expressionMatches.Visibility=Visibility.Collapsed;
-                flashRanges.Clear();flashRanges.AddRange(locations);ShowElfLocations();
-                RebuildSourceLookup();
-                BuildProjects();Log("ELF loaded · "+symbols.Functions.Count+" functions · "+map.Lines.Count+" source locations");
-                try{string actual;uint address=DebugSession.ResolveEntry(symbols,entry.Text,out actual);var location=map.At(address);
-                    if(location!=null){string file=map.ResolveFile(location.File,preferences.DebugSourceRoot);if(file!=null){OpenFile(file);source.GoTo(location.Line);}}}
-                catch(InvalidOperationException){Log("Entry main not found. Choose the board's entry function, e.g. core0_main.");}
-            });
+            save();BuildProjects();RebuildSourceLookup();
         }
         void ShowElfLocations()
         {
@@ -730,15 +703,6 @@ namespace AurixDesktop
                 if(bank.Name=="DFlash0"&&!flashRanges.Any(x=>x.Bank==bank.Name))continue;
                 var line=WpfUi.Text(bank.Name+"  0x"+bank.Start.ToString("X8")+"–0x"+(bank.End-1).ToString("X8"),11,false);
                 line.Foreground=WpfUi.Blue;line.Margin=new Thickness(0,5,0,3);elfLocations.Children.Add(line);
-            }
-        }
-        void RebuildSourceLookup()
-        {
-            actualToMap.Clear();if(map==null)return;
-            foreach(string file in map.Lines.Select(x=>x.File).Distinct(StringComparer.OrdinalIgnoreCase))
-            {
-                string actual=map.ResolveFile(file,preferences.DebugSourceRoot);
-                if(actual!=null&&!actualToMap.ContainsKey(actual))actualToMap.Add(actual,file);
             }
         }
         void ChooseEntry()
@@ -756,44 +720,50 @@ namespace AurixDesktop
         }
         void OpenFile(string path)
         {
+            dock.Reveal(documents);
+            if(openFiles.ContainsKey(path)){documents.Select(path);return;}
             if(!File.Exists(path))return;
             if(new FileInfo(path).Length>4*1024*1024){Log("File exceeds 4 MB viewer limit.");return;}
-            WpfSourcePane pane;if(!openFiles.TryGetValue(path,out pane))
-            {
-                pane=new WpfSourcePane();pane.SetText(File.ReadAllLines(path));pane.PcLine=0;
-                string mapped;actualToMap.TryGetValue(path,out mapped);mapKeys[path]=mapped;
-                string captured=mapped;
-                var lines=map==null||captured==null?new HashSet<int>():new HashSet<int>(map.Lines.Where(x=>x.File==captured).Select(x=>x.Line));
-                pane.HasBreakpoint=line=>session.Breakpoints.Any(b=>b.File==captured&&b.Line==line);
-                pane.IsExecutable=line=>lines.Contains(line);
-                pane.BreakpointRequested+=async line=>{documents.Select(path);await ToggleBreakpoint(line);};
-                openFiles.Add(path,pane);documents.Add(path,pane,true,Path.GetFileName(path));
-            }
+            var pane=new WpfSourcePane();
+            pane.SetText(File.ReadAllLines(path));BindSource(path,pane);
+            pane.BreakpointRequested+=async line=>{documents.Select(path);await ToggleBreakpoint(line);};
+            openFiles.Add(path,pane);documents.Add(path,pane,true,Path.GetFileName(path));
             documents.Select(path);
         }
-        void RebuildExecutable()
+        void BindSource(string path,WpfSourcePane pane)
         {
-            executable.Clear();if(map==null||currentMapFile==null)return;
-            foreach(var item in map.Lines.Where(x=>x.File==currentMapFile).GroupBy(x=>x.Line))
-                {try{executable[item.Key]=map.BreakpointAt(currentMapFile,item.Key).Address;}catch(InvalidOperationException){}}
-            source.Refresh();
+            string mapped;actualToMap.TryGetValue(path,out mapped);mapKeys[path]=mapped;
+            pane.HasBreakpoint=line=>breakpointLines.Contains(Tuple.Create(mapped,line));
+            pane.IsExecutable=line=>map!=null&&map.IsExecutable(mapped,line);
         }
+        readonly HashSet<Tuple<string,int>> breakpointLines=new HashSet<Tuple<string,int>>();
         async Task ToggleBreakpoint(int line)
         {
             if(map==null||currentMapFile==null)return;
-            try{var location=map.BreakpointAt(currentMapFile,line);
-                await Run(async()=>{UpdateState(await Task.Run(()=>session.ChangeBreakpoints(()=>session.Toggle(location))));UpdateBreakpoints();source.Refresh();});}
+            try
+            {
+                var location=map.BreakpointAt(currentMapFile,line);
+                await Run(async()=>{
+                    try{UpdateState(await Task.Run(()=>session.ChangeBreakpoints(()=>session.Toggle(location))));}
+                    finally{UpdateBreakpoints();}
+                });
+            }
             catch(Exception error){Report(error);}
         }
         void BeginToggle(){var ignored=ToggleBreakpoint(source.CurrentLine);}
-        void UpdateBreakpoints(){breakpoints.Items.Clear();foreach(var item in session.Breakpoints)breakpoints.Items.Add(item);}
+        void UpdateBreakpoints()
+        {
+            breakpoints.Items.Clear();breakpointLines.Clear();
+            foreach(var item in session.Breakpoints){breakpoints.Items.Add(item);breakpointLines.Add(Tuple.Create(item.File,item.Line));}
+            source.Refresh();
+        }
         async Task Start()
         {
             await Run(async()=>{string actual;uint address=DebugSession.ResolveEntry(symbols,entry.Text,out actual);
                 preferences.DebugEntry=entry.Text;save();UpdateState(await Task.Run(()=>session.Start(address,preferences.DasPort)));});
         }
         readonly CheckBox ignoreInterrupts=new CheckBox{
-            Content="Ignore interrupts",Foreground=WpfUi.Ink,VerticalAlignment=VerticalAlignment.Center,
+            Content="IgrISR",Foreground=WpfUi.Ink,VerticalAlignment=VerticalAlignment.Center,
             Margin=new Thickness(8,0,0,0),ToolTip="Step Into / Over: run detected interrupts to their return address. ISR code still runs."};
         async Task Step(Func<bool,DebugSnapshot> action)
         {
@@ -811,7 +781,7 @@ namespace AurixDesktop
                     throw failure;
                 });
             }
-            finally{stepping.Dispose();stepping=null;}
+            finally{stepping.Dispose();stepping=null;UpdateButtons();}
         }
         async Task ReadMemory()
         {
@@ -927,9 +897,14 @@ namespace AurixDesktop
                     try
                     {
                         var updated=await Task.Run(()=>BuildExpressionItem(item.Name,true));
-                        if(updated!=null)expressionRoots[i]=updated;
+                        int current=expressionRoots.IndexOf(item);
+                        if(updated!=null&&current>=0)expressionRoots[current]=updated;
                     }
-                    catch(Exception error){item.Value="";Log("Expression "+item.Name+": "+error.Message);}
+                    catch(Exception error)
+                    {
+                        ClearValue(item);if(DebugSession.IsConnectionLoss(error))throw;
+                        Log("Expression "+item.Name+": "+error.Message);
+                    }
                 }
                 RenderExpressions();
             });}
@@ -948,7 +923,7 @@ namespace AurixDesktop
                 if(session.ConnectionLost)await HandleLostConnection(failure);
                 else Report(failure);
             }
-            if(refresh)await RefreshExpressions();
+            if(refresh){await RefreshExpressions();QueueInspectors();}
         }
         async Task HandleLostConnection(Exception error)
         {
@@ -961,18 +936,17 @@ namespace AurixDesktop
         }
         void UpdateState(DebugSnapshot snapshot)
         {
+            if(snapshot.State!=0&&!closeRequested&&!poll.IsEnabled)poll.Start();
             last=snapshot;state.Foreground=WpfUi.Ink;state.Text=snapshot.State==3?"Paused · PC 0x"+snapshot.Pc.GetValueOrDefault().ToString("X8"):
                 snapshot.State==1?"CPU0 running":"Disconnected";
-            foreach(var pane in openFiles.Values)
-            {
-                pane.PcLine=0;
-            }
+            UpdateInspectors();
+            foreach(var pane in openFiles.Values)pane.PcLine=0;
             if(snapshot.State==3&&snapshot.Pc.HasValue&&map!=null)
             {
-                var location=map.At(snapshot.Pc.Value);if(location!=null){string path=map.ResolveFile(location.File,preferences.DebugSourceRoot);
+                var location=map.At(snapshot.Pc.Value);if(location!=null){string path=ActualFile(location.File);
                     if(path!=null)
                     {
-                        if(path!=currentActualFile)OpenFile(path);
+                        if(path!=currentActualFile)OpenFile(path);else dock.Reveal(documents);
                         WpfSourcePane stopped;
                         if(openFiles.TryGetValue(path,out stopped)&&location.Line>0&&location.Line<=stopped.LineCount)
                         {
@@ -983,29 +957,12 @@ namespace AurixDesktop
             }
             UpdateButtons();
         }
-        void UpdateButtons()
-        {
-            if(connectButton==null)return;bool halted=session.Connected&&last.State==3;
-            ignoreInterrupts.IsEnabled=!working&&!recoveringConnection&&!closeRequested;
-            connectButton.Content=session.Connected?"Disconnect":"Connect";
-            connectButton.Background=session.Connected?WpfUi.Brush("#a83434"):WpfUi.Brush("#1769aa");
-            foreach(var button in controls)button.IsEnabled=!working&&!recoveringConnection&&!closeRequested;
-            startButton.IsEnabled=!working&&!recoveringConnection&&!closeRequested&&symbols!=null;
-            continueButton.IsEnabled=!working&&!recoveringConnection&&!closeRequested&&halted;pauseButton.IsEnabled=!working&&!recoveringConnection&&!closeRequested&&session.Connected;
-            intoButton.IsEnabled=!working&&!recoveringConnection&&!closeRequested&&halted&&map!=null;overButton.IsEnabled=!working&&!recoveringConnection&&!closeRequested&&halted;returnButton.IsEnabled=!working&&!recoveringConnection&&!closeRequested&&halted;
-            foreach(var button in new[]{startButton,continueButton,pauseButton,intoButton,overButton,returnButton})
-            {
-                button.Background=button.IsEnabled?WpfUi.Brush("#111315"):WpfUi.Brush("#3b3e42");
-                button.Foreground=button.IsEnabled?WpfUi.Ink:WpfUi.Brush("#a3aab2");
-                button.BorderBrush=button.IsEnabled?WpfUi.Brush("#4b5056"):WpfUi.Brush("#3b3e42");
-            }
-        }
-        async Task Run(Func<Task> action)
+        async Task Run(Func<Task> action,bool refreshWatches=true)
         {
             if(working||recoveringConnection||closeRequested)return;working=true;UpdateButtons();bool refresh=false;Exception failure=null;
             try{while(polling)await Task.Delay(10);await action();}
             catch(Exception error){failure=error;}
-            finally{working=false;UpdateButtons();refresh=!refreshingExpressions&&!closing&&!closeRequested&&session.Connected&&last.State==3&&expressionRoots.Count>0;}
+            finally{working=false;UpdateButtons();refresh=refreshWatches&&!refreshingExpressions&&!closing&&!closeRequested&&session.Connected&&last.State==3&&expressionRoots.Count>0;}
             if(failure!=null)
             {
                 if(!session.ConnectionLost&&DebugSession.IsConnectionLoss(failure))session.MarkConnectionLost();
@@ -1013,13 +970,14 @@ namespace AurixDesktop
                 else Report(failure);
             }
             if(refresh)await RefreshExpressions();
+            QueueInspectors();
         }
         void Log(string message)
         {
             if(!Dispatcher.CheckAccess()){Dispatcher.BeginInvoke((Action)(()=>Log(message)));return;}
             if(closing)return;console.AppendText(DateTime.Now.ToString("HH:mm:ss")+"  "+message+Environment.NewLine);
             if(console.Text.Length>200000)console.Text=console.Text.Substring(100000);
-            console.ScrollToEnd();if(externalLog!=null)externalLog("[Debug] "+message);
+            if(scrollConsole.IsChecked==true)console.ScrollToEnd();if(externalLog!=null)externalLog("[Debug] "+message);
         }
         void Report(Exception error){state.Text="Error · "+error.Message;state.Foreground=WpfUi.Red;Log(error.ToString());}
     }

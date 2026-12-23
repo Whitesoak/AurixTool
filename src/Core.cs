@@ -82,6 +82,7 @@ namespace AurixDesktop
         public string DebugElf { get; set; }
         public string DebugSourceRoot { get; set; }
         public string DebugEntry { get; set; }
+        public string DebugLayout { get; set; }
         public List<string> DebugProjects { get; set; }
         public string ConvertElf { get; set; }
         public string ConvertOutput { get; set; }

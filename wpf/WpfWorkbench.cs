@@ -150,20 +150,37 @@ namespace AurixDesktop
             console.VerticalScrollBarVisibility=ScrollBarVisibility.Auto;console.BorderThickness=new Thickness(0);console.Padding=new Thickness(10);
             var logs=new WpfTabs();logs.Add("CONSOLE",console);var card=WpfUi.Card(logs,6);Grid.SetRow(card,3);content.Children.Add(card);
         }
+        Border programFrame,convertFrame,activeFrame;
+        OperationMode programMode;
         void SetPage(string page)
         {
-            content.Children.Remove(content.Children.OfType<Border>().FirstOrDefault(x=>Grid.GetRow(x)==1));
-            Border frame=page=="Convert"?BuildConvert():BuildProgram();Grid.SetRow(frame,1);content.Children.Add(frame);
-            description.Text=page=="Convert"?"Convert · ELF → BIN":"Program · TC36x";
+            bool convert=page=="Convert";
+            if(activeFrame!=null&&activeFrame==(convert?convertFrame:programFrame))return;
+            if(activeFrame!=null)activeFrame.Visibility=Visibility.Collapsed;
+            if(convert)
+            {
+                if(convertFrame==null)convertFrame=BuildConvert();
+                activeFrame=convertFrame;preferences.LastMode=OperationMode.Convert;
+            }
+            else
+            {
+                if(programFrame==null)
+                {
+                    programMode=preferences.LastMode==OperationMode.Convert?OperationMode.App:preferences.LastMode;
+                    programFrame=BuildProgram();
+                }
+                activeFrame=programFrame;preferences.LastMode=programMode;
+            }
+            if(activeFrame.Parent==null){Grid.SetRow(activeFrame,1);content.Children.Add(activeFrame);}
+            activeFrame.Visibility=Visibility.Visible;WpfUi.Reveal(activeFrame);
+            description.Text=convert?"Convert · ELF → BIN":"Program · TC36x";
             foreach(var pair in navigation)pair.Value.Background=pair.Key==page?WpfUi.Brush("#304f69"):WpfUi.Brush("#2b2d30");
-            if(page=="Convert")preferences.LastMode=OperationMode.Convert;
-            else if(preferences.LastMode==OperationMode.Convert)preferences.LastMode=OperationMode.App;
-            Save();
+            ScheduleSave();
         }
         Border BuildProgram()
         {
             var tabs=new WpfTabs();tabs.Add("Erase",ErasePage());tabs.Add("Single Program",SinglePage());tabs.Add("Boot + App",PairedPage());tabs.Add("CAN Program",CanProgramPage());
-            tabs.SelectedChanged+=key=>{preferences.LastMode=key=="Erase"?OperationMode.Erase:key=="Boot + App"?OperationMode.BootApp:key=="CAN Program"?OperationMode.Can:OperationMode.App;ScheduleSave();};
+            tabs.SelectedChanged+=key=>{programMode=preferences.LastMode=key=="Erase"?OperationMode.Erase:key=="Boot + App"?OperationMode.BootApp:key=="CAN Program"?OperationMode.Can:OperationMode.App;ScheduleSave();};
             tabs.Select(preferences.LastMode==OperationMode.Erase?"Erase":preferences.LastMode==OperationMode.BootApp?"Boot + App":preferences.LastMode==OperationMode.Can?"CAN Program":"Single Program");
             return WpfUi.Card(tabs,7);
         }

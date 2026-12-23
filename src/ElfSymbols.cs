@@ -46,6 +46,10 @@ namespace AurixDesktop
         static string Z(byte[] b,uint offset){int p=checked((int)offset);Bound(b,p,1);return Z(b,ref p,b.Length);}
         public static ElfSymbols Load(string path)
         {
+            return Load(path,null);
+        }
+        internal static ElfSymbols Load(string path,Action<int> progress)
+        {
             FlashPlan.ValidateElf(path);var result=new ElfSymbols{FileName=path,Variables=new List<ElfVariable>(),Functions=new List<ElfFunction>()};
             byte[] b=File.ReadAllBytes(path);Bound(b,0,52);uint sh=U32(b,32);int count=U16(b,48),entry=U16(b,46),names=U16(b,50);
             if(entry<40||count==0||names>=count)throw new InvalidDataException("ELF 缺少节表或节表格式不支持。");Bound(b,sh,(long)entry*count);
@@ -64,7 +68,7 @@ namespace AurixDesktop
             }
             if(named.ContainsKey(".debug_info")&&named.ContainsKey(".debug_abbrev"))
             {
-                try{result.ReadDebug(Slice(b,named[".debug_info"]),Slice(b,named[".debug_abbrev"]),named.ContainsKey(".debug_str")?Slice(b,named[".debug_str"]):new byte[0]);}
+                try{result.ReadDebug(Slice(b,named[".debug_info"]),Slice(b,named[".debug_abbrev"]),named.ContainsKey(".debug_str")?Slice(b,named[".debug_str"]):new byte[0],progress);}
                 catch(Exception ex){if(!(ex is InvalidDataException||ex is OverflowException||ex is ArgumentException))throw;result.Warning="DWARF 部分未解析："+ex.Message+"；仍可按符号地址读取原始字节。";result.types.Clear();foreach(var v in result.Variables)v.Type=null;}
             }
             else result.Warning="ELF 无 DWARF 类型信息，按符号地址读取原始字节。";
@@ -91,11 +95,13 @@ namespace AurixDesktop
             }
         }
         static bool Wanted(uint tag){return new uint[]{1,4,13,15,19,22,23,33,36,38,40,52,53,55}.Contains(tag);}
-        void ReadDebug(byte[] info,byte[] abbrev,byte[] strings)
+        void ReadDebug(byte[] info,byte[] abbrev,byte[] strings,Action<int> progress)
         {
             var tables=new Dictionary<uint,Dictionary<uint,Abbreviation>>();var debugVariables=new List<DebugType>();int p=0;
+            int nextReport=0;
             while(p<info.Length)
             {
+                if(progress!=null&&p>=nextReport){progress((int)(100L*p/info.Length));nextReport=p+Math.Max(1,info.Length/100);}
                 uint unit=(uint)p,length=(uint)Fixed(info,ref p,4,info.Length);if(length==0)continue;if(length==uint.MaxValue)throw new InvalidDataException("暂不支持 DWARF64。");int end=checked(p+(int)length);Bound(info,p,length);
                 int version=(int)Fixed(info,ref p,2,end);uint tableOffset=(uint)Fixed(info,ref p,4,end);int addressSize=(int)Fixed(info,ref p,1,end);
                 if(version<2||version>4||addressSize!=4)throw new InvalidDataException("需要 32 位 DWARF 2/3/4 调试信息。");

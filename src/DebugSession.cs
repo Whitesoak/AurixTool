@@ -28,7 +28,8 @@ namespace AurixDesktop
         uint InterruptControl();
         uint VectorBase();
     }
-    internal sealed class McdDebugTarget : IDebugTarget,IInterruptTarget
+    internal interface IDebugRegisters { uint ReadRegister(string name); }
+    internal sealed class McdDebugTarget : IDebugTarget,IInterruptTarget,IDebugRegisters
     {
         readonly McdMemoryReader reader=new McdMemoryReader();
         public McdDebugTarget(Action<string> trace){reader.Trace=trace;}
@@ -37,6 +38,7 @@ namespace AurixDesktop
         public void Connect(int port){reader.Connect(port);}
         public uint State(){return reader.QueryState();}
         public uint Pc(){return reader.ReadProgramCounter();}
+        public uint ReadRegister(string name){return reader.ReadDebugRegister(name);}
         public uint ReturnAddress(){return reader.ReadAddressRegister11();}
         public uint InterruptControl(){return reader.ReadDebugRegister("ICR");}
         public uint VectorBase(){return reader.ReadDebugRegister("BIV");}
@@ -253,6 +255,14 @@ namespace AurixDesktop
             }
             else if(state==1&&entry.HasValue)result.Message="正在运行到启动停点 0x"+entry.Value.ToString("X8")+"（可暂停）";
             return result;
+        }
+        public uint ReadRegister(string name)
+        {
+            RequireHalted();
+            if(name=="PC")return target.Pc();
+            var registers=target as IDebugRegisters;
+            if(registers==null)throw new NotSupportedException("CPU0 register access unavailable.");
+            return registers.ReadRegister(name);
         }
         public byte[] ReadCode(uint pc){RequireHalted();return target.Read(pc,32);}
         public byte[] ReadMemory(uint address,int size){if(!Connected)throw new InvalidOperationException("Connect Debug first.");MemoryRange.Validate(address,size);return target.Read(address,size);}

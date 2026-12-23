@@ -25,7 +25,15 @@ Use **Import** to load the ELF built for the firmware currently on the board. Th
 
 Set **Entry** to `main`, another ELF function, or a `0x` address. Start resets the MCU and runs to Entry. Continue, Pause, Step Into, Step Over, Step Return, and Instruction Step act on CPU0. A blue pointer marks the halted source line. Adding or removing a breakpoint while running briefly pauses CPU0, updates hardware breakpoints, and resumes. Closing Debug clears its breakpoints and disconnects, preserving the CPU's running or halted state. Source stepping requires DWARF line information. Hardware breakpoint capacity is limited by the target.
 
-The right pane has Flash / RAM, Expressions, and Breakpoints. Flash / RAM shows the PFlash0 bank address and DFlash0 when present in the ELF. Write Flash uses the 2.7 backup, sector-preservation, mapping check, and readback flow; Reset & Run starts the target afterward. Expressions accepts ELF symbols and members plus `+ - * /` and parentheses. Search the box above the expression list by variable name, member name, or full member path; press Enter or double-click a result to add it. Use ↻ to refresh, + to insert an inline expression after the selected variable, × to remove it, and ×× to clear all. Press Enter or Tab, or click away, to apply; Esc cancels. Structs and arrays can be expanded; Address and Type appear beside Value. Ctrl + mouse wheel scrolls horizontally. The Console is at the bottom.
+Import shows the current stage and estimated progress while resolving symbols, line information, flash sections and source paths. A moving bar indicates that objdump is still decoding the line table.
+
+**Arrange views.** Drag a view tab to another group's center to merge it, or to an edge to split the area. The blue preview shows the drop location. Drag along a tab strip to reorder tabs, including source files. Drag dividers to resize and double-click a tab to maximize or restore it. Debug saves the layout on close. Use **Window** to find a view or **View → Reset Layout** to return to the default arrangement.
+
+**Navigate.** Alt+Left / Alt+Right go back and forward. The crosshair jumps to the paused instruction. Double-click a breakpoint or a mapped function in Outline to open its source. F5 continues, F10 steps over, F11 steps in and Shift+F11 steps out. **IgrISR** lets Step Into and Step Over run detected interrupt handlers to their return address. Interrupts still execute.
+
+**Inspect.** Variables lists ELF variables with fixed addresses. Select a variable and click Read while paused, or double-click to watch it in Expressions. Registers shows PC and the CPU0 data and address registers. SFR shows selected system registers exposed by the debug driver. Disassembly decodes a snapshot of 32 bytes at the paused PC. Console supports copying, clearing and automatic scrolling.
+
+Flash / RAM shows the PFlash0 bank address and DFlash0 when present in the ELF. Write Flash uses the 2.7 backup, sector-preservation, mapping check, and readback flow; Reset & Run starts the target afterward. Expressions accepts ELF symbols and members plus `+ - * /` and parentheses. Search the box above the expression list by variable name, member name, or full member path; press Enter or double-click a result to add it. Use the circular arrow to refresh, + to insert an inline expression after the selected variable, × to remove it, and the trash icon to clear all. Press Enter or Tab, or click away, to apply; Esc cancels. Structs and arrays can be expanded; Address and Type appear beside Value. Ctrl + mouse wheel scrolls horizontally. The Console is at the bottom.
 
 **Write Boot → App Flag** writes the TC36x startup marker at `0xAF000000` using a full DFlash backup and readback check. It skips writing if the marker already matches and does not reset the MCU.
 
@@ -70,7 +78,15 @@ If Connect fails, run `tools\ConnectionSmoke.exe` from the installed folder in P
 
 先用 Import 导入与板上程序一致的 ELF。PROJECT 树显示源码文件，打开 `.c` 或 `.h` 会生成页签。在源码行号旁点击或按 F9 可设置断点。Entry 默认为 `main`，也可填写函数名或 `0x` 地址。Start 从入口启动；Continue、Pause 和步进按钮控制 CPU0。暂停时蓝色指针标记当前位置。
 
-右侧提供 Flash / RAM、Expressions 和 Breakpoints。Expressions 支持 ELF 变量、结构体成员与 `+ - * /` 运算；上方搜索框可按变量名、成员名或完整成员路径查找，按 Enter 或双击结果即可添加。点击 + 也可添加，输入后按 Enter、Tab 或点击框外提交。× 删除选中项，×× 清空。Ctrl + 滚轮横向滚动。下方是 Console。
+导入时会显示 ELF 解析阶段及估算进度。等待 objdump 解码行号表时显示循环进度条。解析失败后可以重新导入。
+
+**调整布局**　拖动视图标签到另一组中央即可合并，拖到边缘可上下或左右分屏。蓝色区域预览停靠位置。沿标签栏拖动可调整顺序，源码标签也可排序。拖动分隔条调整大小，双击标签放大或还原。关闭 Debug 时自动保存布局。通过 **Window** 找到各个视图，点击 **View → Reset Layout** 恢复默认布局。
+
+**导航与步进**　Alt+左 / 右方向键后退和前进，准星按钮返回当前暂停位置。双击 Breakpoints 的断点或 Outline 中的函数跳转到源码。F5 继续，F10 步过，F11 步入，Shift+F11 返回。勾选 **IgrISR** 后，步入和步过遇到已识别的中断时会尝试运行到中断返回地址，中断仍会执行。
+
+**查看数据**　Variables 列出 ELF 中有固定地址的变量，暂停时选中后点 Read 读取，双击加入 Expressions。Registers 显示 CPU0 的 PC、数据和地址寄存器。SFR 显示驱动提供的部分 CPU 系统寄存器。Disassembly 显示暂停位置起始 32 字节的反汇编。Console 支持复制、清空和自动滚动。Flash / RAM 默认在右下方。
+
+Expressions 支持 ELF 变量、结构体成员与 `+ - * /` 运算；上方搜索框可按变量名、成员名或完整成员路径查找，按 Enter 或双击结果即可添加。点击 + 也可添加，输入后按 Enter、Tab 或点击框外提交。× 删除选中项，垃圾桶图标清空。Ctrl + 滚轮横向滚动。下方是 Console。
 
 **Write Boot → App Flag** 快捷写入 `0xAF000000` 的 TC36x 启动标识；先备份 DFlash，写后回读校验。标识已正确时跳过写入，不自动复位。
 
